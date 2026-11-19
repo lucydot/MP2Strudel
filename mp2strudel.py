@@ -4,7 +4,7 @@ MP2Strudel workflow:
 
 1. Pull in data from Materials Project API
 2. Fit the phonon DOS with Gaussian peaks (SingingMaterials package)
-3. Write processed data as a JSON file to data/<formula>_<mpid>_<projection>_<temp>.json
+3. Write processed data as a JSON file to data/<formula>_<mpid>_<temp>.json
 4. Embed the peak data in Strudel code and create a link that opens it in the editor.
 
 Example usage:
@@ -17,18 +17,13 @@ Environment:
 This code can be run from any directory, with MP_API_KEY in a .env file:
 
 Options:
-    --temps          "athermal" and/or temperatures in K (default: athermal)
-    --projection     total, element or site (default: element)
-    --n-peaks        one number for every projection, or LABEL=N pairs (default 9)
+    --temps          "athermal" and/or whole-number temperatures in K (default: athermal)
+    --n-peaks        one number for total and every element, or LABEL=N pairs, e.g. total=9 Ca=6 (default 9)
     --smoothing      THz; one number, or LABEL=X pairs (default 0.3)
     --min-frequency  THz; leave the lowest frequencies out of the fit (default 0)
     --octaves-down   N; play the true phonon frequencies N octaves lower, i.e. divide by 2**N
                      (default 35, which puts 1 THz at 29.1 Hz)
-    --pitch-map      THZ HZ; instead of --octaves-down, phonon frequency THZ sounds at HZ and every other
-                     frequency is scaled by the same factor (e.g. 1 110 puts 1 THz on A2)
     --png            also save a plot of each fit to plots/<same name>.png
-    --copy           also copy the Strudel block to the clipboard (macOS pbcopy)
-    --no-open        don't open the Strudel link in the browser
 
 The Strudel code and a strudel.cc link that opens it are also written to strudel.js (overwritten each run).
 Peak data is embedded in the code and link, so neither Git nor hosted JSON files are needed to play it.
@@ -37,42 +32,35 @@ Peak data is embedded in the code and link, so neither Git nor hosted JSON files
 import argparse
 import base64
 import json
-import subprocess
 import webbrowser
 from pathlib import Path
 from urllib.parse import quote
 
+import matplotlib.pyplot as plt
 import numpy as np
-from singingmaterials import frequency_mapping, mp_interface, peak_fitting
+from singingmaterials import (
+    frequency_mapping,
+    mp_interface,
+    peak_fitting,
+    visualisation,
+)
 
 DATA_DIR = Path("data")
 PLOT_DIR = Path("plots")
-STRUDEL_FILE = Path("strudel.js")  # latest Strudel code and link; overwritten each run
-# two octaves below SingingMaterials' default (33), which sounded too high for stiff materials like diamond
-DEFAULT_OCTAVES_DOWN = frequency_mapping.DEFAULT_OCTAVES_DOWN + 2
-DEFAULT_PITCH_MAP = (  # (THz, Hz): 1 THz sounds at 29.1 Hz
-    1.0,
-    frequency_mapping.phonon_to_audible_octaves(1e12, DEFAULT_OCTAVES_DOWN),
-)
-AUDIBLE_RANGE = (
-    20.0,
-    20000.0,
-)  # Hz, typical limits of human hearing - used in warnings
-COMFORTABLE_RANGE = (
-    50.0,
-    5000.0,
-)  # Hz, where pitch is clear and most speakers are audible - used in warnings
+STRUDEL_FILE = Path("strudel.js")  # overwritten each run
+# phonon peaks are typically 1-40 THz
+# dividing by 2**35 maps this to 29-1160 Hz, inside the human hearing range (~20-20000 Hz)
+DEFAULT_OCTAVES_DOWN = 35
 
 
 def temp_tag(temp):
-    """'athermal', '300K', or '300p5K' for 300.5 K ('.' is not allowed in a JS name)."""
-    return "athermal" if temp is None else f"{temp}K".replace(".", "p")
+    """'athermal' or e.g. '300K'."""
+    return "athermal" if temp is None else f"{temp}K"
 
 
-def export_name(mp_id, formula, projection, temp):
-    """one name used both as the file stem and as the JS const in the Strudel block,
-    e.g. CaCO3_mp3953_element_300K."""
-    return f"{formula}_{mp_id.replace('-', '')}_{projection}_{temp_tag(temp)}"
+def export_name(mp_id, formula, temp):
+    """data file stem and the JS const, e.g. CaCO3_mp3953_300K."""
+    return f"{formula}_{mp_id.replace('-', '')}_{temp_tag(temp)}"
 
 
 def settings_for_material(setting, labels):
@@ -83,211 +71,99 @@ def settings_for_material(setting, labels):
         return setting
 
 
-def pitch_warnings(fits, peaks):
-    """one line per peak whose audible pitch is outside the comfortable range, or outside range of typical human hearing."""
-    lines = []
-    for label, v in peaks.items():
-        for f, a in zip(fits[label]["centres"], v["freq"]):
-            if AUDIBLE_RANGE[0] <= a <= AUDIBLE_RANGE[1]:
-                if COMFORTABLE_RANGE[0] <= a <= COMFORTABLE_RANGE[1]:
-                    continue
-                why = (
-                    "low, may be inaudible on small speakers"
-                    if a < COMFORTABLE_RANGE[0]
-                    else "high, may sound shrill"
-                )
-            else:
-                why = (
-                    "below human hearing"
-                    if a < AUDIBLE_RANGE[0]
-                    else "above human hearing"
-                )
-            lines.append(f"{label} peak at {f / 1e12:.2f} THz -> {a:g} Hz ({why})")
-    return lines
-
-
-def peaks_to_json(fits, pitch_map=DEFAULT_PITCH_MAP):
-    """one entry per label (element, site or 'total'), each holding lists ordered by frequency.
-    DOS ratios are relative to the tallest peak across all labels, as in peak_fitting.save_peak_fit."""
-    all_dos = np.concatenate([f["dos"] for f in fits.values()])
-    ref_dos = np.max(all_dos) if len(all_dos) else 1.0
-
-    def r(values, n=6):
-        return [float(round(float(v), n)) for v in values]
-
-    def to_audible(
-        values,
-    ):  # same scaling for centres and widths, so a peak keeps its shape in pitch
-        return r(
-            frequency_mapping.phonon_to_audible_scaled(
-                values, pitch_map[0] * 1e12, pitch_map[1]
-            ),
-            2,
-        )
-
+def peaks_to_json(fits, octaves_down=DEFAULT_OCTAVES_DOWN):
+    """one entry per label (element or 'total'), each holding lists ordered by frequency.
+    DOS ratios are relative to the tallest peak of that label, so each label's D goes up to 1.
+    Hz are rounded to whole numbers and D to 3 decimal places, to keep the Strudel link short."""
     out = {}
     for label, f in fits.items():
+        # same scaling for centres and widths, so a peak keeps its shape in pitch
+        freq = frequency_mapping.phonon_to_audible_octaves(f["centres"], octaves_down)
+        width = frequency_mapping.phonon_to_audible_octaves(f["fwhms"], octaves_down)
+        D = np.asarray(f["dos"]) / np.max(f["dos"])
         out[label] = {
-            # short names, for use in Strudel
-            "freq": to_audible(f["centres"]),  # Hz, audible pitch of each peak
-            "width": to_audible(f["fwhms"]),  # Hz, audible FWHM (same scaling as freq)
-            "D": r(f["dos"] / ref_dos, 4),  # DOS / tallest peak's DOS (0-1)
+            "freq": [round(x) for x in freq],  # Hz, audible pitch of each peak
+            "width": [round(x) for x in width],  # Hz, audible FWHM
+            "D": [
+                round(float(x), 3) for x in D
+            ],  # DOS / this label's tallest peak (0-1)
         }
     return out
 
 
-def save_plot(fits, formula, path):
-    """save peak_fitting fits as a png using SingingMaterials' plot_peak_fits."""
-    import matplotlib
-
-    matplotlib.use("Agg")  # draw to file without opening windows
-    import matplotlib.pyplot as plt
-    from singingmaterials import visualisation
-
-    axes = visualisation.plot_peak_fits(fits)
-    fig = axes[0].figure
-    first = next(iter(fits.values()))
-    at = "" if first["temperature"] is None else f" at {first['temperature']:g} K"
-    fig.suptitle(
-        f"{formula} ({first['mp_id']}): phonon DOS peaks by {first['projection']}{at}"
-    )
+def save_plot(fits, path):
+    """save peak_fitting fits as a png, titled with the file name (e.g. CaCO3_mp3953_300K)."""
+    fig = visualisation.plot_peak_fits(fits)[0].figure
+    fig.suptitle(path.stem)
     fig.savefig(path, dpi=200)
     plt.close(fig)
     print(f"wrote {path}")
 
 
-def export_material(
+def fit_material(
     mp_id,
     temps,
-    projection,
     n_peaks,
     smoothing,
     min_frequency,
-    pitch_map=DEFAULT_PITCH_MAP,
     octaves_down=DEFAULT_OCTAVES_DOWN,
     png=False,
 ):
-    """fit and write one JSON file per temperature; return a description of what was written."""
+    """fit the total DOS and each element's DOS, and write one JSON file per temperature"""
     dos_dict = mp_interface.get_dos_raw_mp(mp_id)  # cached locally as <mp_id>_dos.json
     formula = dos_dict["metadata"]["formula"]
-    labels = list(peak_fitting._projections(dos_dict, projection))
+    # fit the total DOS first, then each element
+    proj_labels = {
+        proj: list(peak_fitting._projections(dos_dict, proj))
+        for proj in ("total", "element")
+    }
+    labels = [lab for labs in proj_labels.values() for lab in labs]
     n_peaks_m = settings_for_material(n_peaks, labels)
     smoothing_m = settings_for_material(smoothing, labels)
 
-    files, plots = {}, []
+    files = {}
     for temp in temps:
-        fits = peak_fitting.fit_dos_peaks(
-            dos_dict=dos_dict,
-            projection=projection,
-            temperature=temp,
-            n_peaks=n_peaks_m,
-            smoothing=smoothing_m,
-            min_frequency=min_frequency,
-        )
-        # the JSON holds only the peaks, {label: {freq, width, D}}; the metadata goes in
-        # data/index.json and in the comments of the Strudel code
-        peaks = peaks_to_json(fits, pitch_map)
-        path = DATA_DIR / f"{export_name(mp_id, formula, projection, temp)}.json"
+        fits = {}
+        for proj, labs in proj_labels.items():
+            fits.update(
+                peak_fitting.fit_dos_peaks(
+                    dos_dict=dos_dict,
+                    projection=proj,
+                    temperature=temp,
+                    n_peaks=settings_for_material(n_peaks_m, labs),
+                    smoothing=settings_for_material(smoothing_m, labs),
+                    min_frequency=min_frequency,
+                )
+            )
+        # the JSON holds only the peaks, {label: {freq, width, D}}
+        peaks = peaks_to_json(fits, octaves_down)
+        path = DATA_DIR / f"{export_name(mp_id, formula, temp)}.json"
         path.write_text(json.dumps(peaks, indent=1, ensure_ascii=False))
         counts = ", ".join(f"{k}:{len(v['freq'])}" for k, v in peaks.items())
         print(f"wrote {path}  (peaks {counts})")
-        warnings = pitch_warnings(fits, peaks)
-        if warnings:
-            print(
-                f"  warning: {len(warnings)} peak(s) outside comfortable hearing "
-                f"({COMFORTABLE_RANGE[0]:g}-{COMFORTABLE_RANGE[1]:g} Hz); "
-                "adjust --octaves-down or --pitch-map if needed:"
-            )
-            for line in warnings:
-                print(f"    {line}")
         files[temp] = path
         if png:
             plot_path = PLOT_DIR / path.with_suffix(".png").name
-            save_plot(fits, formula, plot_path)
-            plots.append(plot_path)
+            save_plot(fits, plot_path)
 
     return {
         "mp_id": mp_id,
         "formula": formula,
-        "labels": labels,
-        "projection": projection,
-        "settings": {
-            "n_peaks": n_peaks_m,
-            "smoothing_THz": smoothing_m,
-            "min_frequency_THz": min_frequency,
-            "pitch_map": {"THz": pitch_map[0], "Hz": pitch_map[1]},
-            "octaves_down": octaves_down,  # None when --pitch-map was used
-        },
         "files": files,
-        "plots": plots,
     }
 
 
-def short_names(materials):
-    """short JS names for each (file, label) pair, e.g. C, or C_300K / CaCO3_C_300K when needed to keep
-    them unique. Every name uses the same level of detail, so the block reads consistently."""
-    entries = [
-        (m, temp, path, lab)
-        for m in materials
-        for temp, path in m["files"].items()
-        for lab in m["labels"]
-    ]
-    levels = [
-        lambda m, temp, lab: lab,
-        lambda m, temp, lab: f"{lab}_{temp_tag(temp)}",
-        lambda m, temp, lab: f"{m['formula']}_{lab}_{temp_tag(temp)}",
-        lambda m, temp, lab: (
-            f"{m['formula']}_{m['mp_id'].replace('-', '')}_{lab}_{temp_tag(temp)}"
-        ),
-    ]
-    for level in levels:
-        names = [level(m, temp, lab) for m, temp, _, lab in entries]
-        if len(set(names)) == len(names):
-            break
-    return [(name, path, lab) for name, (_, _, path, lab) in zip(names, entries)]
-
-
-def describe_setting(setting):
-    """9 -> '9';  {'Ca': 6, 'C': 4} -> 'Ca=6 C=4'"""
-    if isinstance(setting, dict):
-        return " ".join(f"{k}={v:g}" for k, v in setting.items())
-    return f"{setting:g}"
-
-
-def describe_temp(temp):
-    return "athermal" if temp is None else f"{temp:g} K"
-
-
-def strudel_block(materials, label):
-    settings = materials[0][
-        "settings"
-    ]  # pitch settings are the same for every material in a run
-    if settings["octaves_down"] is not None:
-        pitch = f"phonon frequencies transposed down {settings['octaves_down']} octaves"
-    else:
-        pm = settings["pitch_map"]
-        pitch = f"phonon frequencies scaled so {pm['THz']:g} THz -> {pm['Hz']:g} Hz"
-    lines = [
-        f"// Singing Materials phonon peaks · {label}",
-        f"// pitch: {pitch} (ratios kept)",
-    ]
+def strudel_block(materials):
+    """the Strudel code: one const per material and temperature, holding the peaks of each label."""
+    lines = []
     for m in materials:
-        st = m["settings"]
-        lines += [
-            "",
-            f"// {m['formula']} ({m['mp_id']}) · {m['projection']} projection · "
-            f"peaks: {', '.join(m['labels'])}",
-            f"// fit: n_peaks {describe_setting(st['n_peaks'])}, "
-            f"smoothing {describe_setting(st['smoothing_THz'])} THz, "
-            f"min frequency {st['min_frequency_THz']:g} THz",
-        ]
         for temp, path in m["files"].items():
             peaks = {  # only what the Strudel code uses, to keep the link short
                 lab: {k: v[k] for k in ("freq", "width", "D")}
                 for lab, v in json.loads(path.read_text()).items()
             }
             # one line per list, so freq, width and D are easy to read in the editor
-            lines.append(f"const {path.stem} = {{  // {describe_temp(temp)}")
+            lines.append(f"const {export_name(m['mp_id'], m['formula'], temp)} = {{")
             for lab, v in peaks.items():
                 # Strudel turns "double-quoted" strings into mini-notation patterns, so the key must
                 # be a bare name (C, Ca, O1) or 'single-quoted'
@@ -300,24 +176,13 @@ def strudel_block(materials, label):
                 lines.append("  },")
             lines.append("}")
 
-    shorts = short_names(materials)
-    lines += ["", "// shortcuts to each set of peaks"]
-    lines += [f"const {name} = {path.stem}.{lab}" for name, path, lab in shorts]
-
-    ex = shorts[0][0]
-    lines += [
-        "",
-        "// each shortcut holds one list entry per peak (lowest frequency first):",
-        f"//   {ex}.freq    audible pitch of each peak (Hz)",
-        f"//   {ex}.width   audible peak width, FWHM (Hz)",
-        f"//   {ex}.D       peak DOS / tallest peak's DOS (0-1)",
-    ]
     return "\n".join(lines)
 
 
 def strudel_url(code):
-    """a strudel.cc link that opens with `code` in the editor. Strudel reads the code from the URL hash as
-    encodeURIComponent(base64(UTF-8 code)); see code2hash in Strudel's packages/core/util.mjs."""
+    """a strudel.cc link that opens with embedded strudel strings in the editor.
+    This is doing what strudel.cc does when you click on Share.
+    See code2hash function in https://codeberg.org/uzu/strudel/raw/branch/main/packages/core/util.mjs"""
     encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
     return "https://strudel.cc/#" + quote(encoded, safe="")
 
@@ -325,12 +190,12 @@ def strudel_url(code):
 def parse_temp(value):
     if value.lower() in ("athermal", "none"):
         return None
-    t = float(value)
+    t = int(value)
     if t <= 0:
         raise argparse.ArgumentTypeError(
             "temperatures must be above 0 K (use 'athermal' instead)"
         )
-    return int(t) if t.is_integer() else t
+    return t
 
 
 def parse_setting(values, cast):
@@ -353,32 +218,15 @@ def main():
     )
     p.add_argument("mp_ids", nargs="+")
     p.add_argument("--temps", nargs="+", type=parse_temp, default=[None], metavar="T")
-    p.add_argument(
-        "--projection", choices=["total", "element", "site"], default="element"
-    )
     p.add_argument("--n-peaks", nargs="+", metavar="N")
     p.add_argument("--smoothing", nargs="+", metavar="THZ")
     p.add_argument("--min-frequency", type=float, default=0.0, metavar="THZ")
-    pitch = p.add_mutually_exclusive_group()
-    pitch.add_argument(
+    p.add_argument(
         "--octaves-down", type=int, default=DEFAULT_OCTAVES_DOWN, metavar="N"
     )
-    pitch.add_argument("--pitch-map", nargs=2, type=float, metavar=("THZ", "HZ"))
     p.add_argument("--png", action="store_true")
-    p.add_argument("--copy", action="store_true")
-    p.add_argument("--no-open", action="store_true")
     args = p.parse_args()
 
-    if args.pitch_map is not None:
-        if min(args.pitch_map) <= 0:
-            p.error("--pitch-map needs two positive numbers: THZ HZ")
-        pitch_map, octaves_down = tuple(args.pitch_map), None
-    else:
-        octaves_down = args.octaves_down
-        pitch_map = (
-            1.0,
-            frequency_mapping.phonon_to_audible_octaves(1e12, octaves_down),
-        )
     temps = list(dict.fromkeys(args.temps))  # drop repeats, keep order
     n_peaks = parse_setting(args.n_peaks, int) or peak_fitting.DEFAULT_N_PEAKS
     smoothing = parse_setting(args.smoothing, float) or peak_fitting.DEFAULT_SMOOTHING
@@ -387,44 +235,19 @@ def main():
     if args.png:
         PLOT_DIR.mkdir(exist_ok=True)
     materials = [
-        export_material(
+        fit_material(
             mp_id,
             temps,
-            args.projection,
             n_peaks,
             smoothing,
             args.min_frequency,
-            pitch_map,
-            octaves_down,
+            args.octaves_down,
             args.png,
         )
         for mp_id in args.mp_ids
     ]
 
-    # index of everything exported so far (all runs), with the metadata the data files leave out.
-    # Entries from earlier runs are kept; entries for files that no longer exist are dropped.
-    index_path = DATA_DIR / "index.json"
-    try:
-        index = {e["file"]: e for e in json.loads(index_path.read_text())}
-    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
-        index = {}
-    for m in materials:
-        for temp, path in m["files"].items():
-            index[path.name] = {
-                "file": path.name,
-                "mp_id": m["mp_id"],
-                "formula": m["formula"],
-                "temperature": temp,
-                "projection": m["projection"],
-                "labels": m["labels"],
-                "settings": m["settings"],
-            }
-    index = [e for name, e in sorted(index.items()) if (DATA_DIR / name).is_file()]
-    index_path.write_text(json.dumps(index, indent=1, ensure_ascii=False))
-
-    mats = ", ".join(f"{m['formula']} {m['mp_id']}" for m in materials)
-    label = f"{mats} ({', '.join(map(temp_tag, temps))})"
-    block = strudel_block(materials, label)
+    block = strudel_block(materials)
 
     # backup in case the browser doesn't open: overwritten on every run
     url = strudel_url(block + "\n")
@@ -433,16 +256,8 @@ def main():
         f"// or paste this into the top of the strudel.cc editor:\n{block}\n"
     )
 
-    if args.copy:
-        subprocess.run(["pbcopy"], input=block, text=True, check=True)
-
-    if not args.no_open:
-        webbrowser.open(url)
-        print(f"\nopened in Strudel (code and link also saved to {STRUDEL_FILE})")
-    else:
-        print(f"\nStrudel code and link saved to {STRUDEL_FILE}")
-    if args.copy:
-        print("(code copied to clipboard)")
+    webbrowser.open(url)
+    print(f"\nopened in Strudel (code and link also saved to {STRUDEL_FILE})")
 
 
 if __name__ == "__main__":
